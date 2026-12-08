@@ -176,6 +176,9 @@
       padding: 1px 3px;
       border-radius: 3px;
     }
+    .excel-latest-grade {
+      font-weight: 700;
+    }
     th {
       background: #f2f4f7;
       position: sticky;
@@ -274,10 +277,11 @@
       </p>
       <div class="row">
         <input id="pdfFile" type="file" accept="application/pdf" multiple />
+        <input id="studentTableFile" type="file" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" />
         <input id="studentFilter" type="text" placeholder="Optional Student ID (e.g., B00781408)" />
-        <button id="processBtn">Process PDF</button>
+        <button id="processBtn">Process Files</button>
         <button id="downloadBtn" class="ghost" disabled>Download Excel</button>
-        <div class="file-hint">Instruction: Upload GPA report PDF(s). Actual batch number is mapped automatically from built-in UMass confirmed student data.</div>
+        <div class="file-hint">Instruction: Upload GPA report PDF(s) and the optional student Excel table. Excel rows are added as dated grade attempts using GPA File Version.</div>
       </div>
       <div id="status" class="status"></div>
       <div class="meta">
@@ -448,6 +452,7 @@
     pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.8.69/pdf.worker.min.mjs";
 
     const fileInput = document.getElementById("pdfFile");
+    const studentTableFileInput = document.getElementById("studentTableFile");
     const processBtn = document.getElementById("processBtn");
     const downloadBtn = document.getElementById("downloadBtn");
     const downloadStatusMatrixBtn = document.getElementById("downloadStatusMatrixBtn");
@@ -1417,6 +1422,14 @@
 
     function renderGradeCell(td, column, row) {
       const meta = row.__meta || {};
+      if (column === "Latest Grade" && meta.latestGradeFromExcel) {
+        const span = document.createElement("span");
+        span.className = "excel-latest-grade";
+        span.title = "Latest grade selected from the uploaded Excel table";
+        span.textContent = row[column];
+        td.appendChild(span);
+        return true;
+      }
       if (column === "Latest Grade" && meta.highlightLatestGrade) {
         const span = document.createElement("span");
         span.className = "latest-grade-fail";
@@ -1427,13 +1440,19 @@
       if (column === "All Grades" && Array.isArray(meta.gradeTimeline) && meta.gradeTimeline.length) {
         meta.gradeTimeline.forEach((gradeEntry, idx) => {
           if (idx > 0) td.appendChild(document.createTextNode(", "));
-          if (gradeEntry.highlightPass) {
+          if (gradeEntry.sources?.includes("Excel")) {
+            const span = document.createElement("span");
+            span.className = "excel-latest-grade";
+            span.title = "Grade and version taken from the uploaded Excel table";
+            span.textContent = gradeEntry.label || gradeEntry.grade;
+            td.appendChild(span);
+          } else if (gradeEntry.highlightPass) {
             const span = document.createElement("span");
             span.className = "prior-pass-grade";
-            span.textContent = gradeEntry.grade;
+            span.textContent = gradeEntry.label || gradeEntry.grade;
             td.appendChild(span);
           } else {
-            td.appendChild(document.createTextNode(gradeEntry.grade));
+            td.appendChild(document.createTextNode(gradeEntry.label || gradeEntry.grade));
           }
         });
         return true;
@@ -1753,6 +1772,71 @@
       return Number(m[4]) * 10000 + Number(m[2]) * 100 + (convocationOffset * 10) + batch;
     }
 
+    function normalizeHeader(value) {
+      return String(value ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, " ");
+    }
+
+    async function readStudentTable(file) {
+      if (!file) return [];
+      const data = new Uint8Array(await file.arrayBuffer());
+      const workbook = XLSX.read(data, { type: "array", cellDates: false, raw: true });
+      const sheetName = workbook.SheetNames[0];
+      if (!sheetName) throw new Error("The student Excel file does not contain a worksheet.");
+      const sheet = workbook.Sheets[sheetName];
+      const sourceRows = XLSX.utils.sheet_to_json(sheet, { defval: "", raw: true });
+      if (!sourceRows.length) throw new Error("The student Excel file does not contain any data rows.");
+
+      const aliases = {
+        id: ["bo id", "boid", "unique id", "student id"],
+        name: ["student name", "name"],
+        batch: ["batch", "batch number"],
+        course: ["courses", "course", "course code"],
+        grade: ["grades", "grade"],
+        gpa: ["overall gpa", "gpa"],
+        version: ["gpa file version", "gpa version", "version"]
+      };
+      const headers = Object.keys(sourceRows[0]);
+      const findColumn = names => headers.find(header => names.includes(normalizeHeader(header)));
+      const columns = Object.fromEntries(Object.entries(aliases).map(([key, names]) => [key, findColumn(names)]));
+      const missing = ["id", "course", "grade", "version"].filter(key => !columns[key]);
+      if (missing.length) {
+        throw new Error(`Student Excel file is missing required column(s): ${missing.join(", ")}.`);
+      }
+
+      const seen = new Set();
+      const rows = [];
+      for (const source of sourceRows) {
+        const id = String(source[columns.id] ?? "").trim().toUpperCase();
+        const course = normalizeCourseCode(source[columns.course]);
+        const grade = blankLabel(String(source[columns.grade] ?? "").trim().toUpperCase());
+        const version = normalizeSpaces(String(source[columns.version] ?? ""));
+        if (!id || !course || !version) continue;
+        const duplicateKey = [id, course, version.toUpperCase(), grade].join("::");
+        if (seen.has(duplicateKey)) continue;
+        seen.add(duplicateKey);
+        rows.push({
+          "Unique Id": id,
+          "Batch Number": String(source[columns.batch] ?? "").trim() || "Batch Unknown",
+          "Actual Batch Number": getActualBatchNumber(id),
+          "Name": String(source[columns.name] ?? "").trim() || getHardcodedStudentName(id),
+          "Overall GPA": source[columns.gpa] ?? "",
+          "Total Hours Passed": "",
+          "Total Hours Attempted": "",
+          "Term Batch Number": `Excel ${version}`,
+          "L Level": "EXCEL",
+          "Course Code": course,
+          "Grade": grade,
+          "Title": version,
+          "Source": "Excel"
+        });
+      }
+      if (!rows.length) throw new Error("No usable student rows were found in the Excel file.");
+      return rows;
+    }
+
     function splitTitleValues(value) {
       return String(value || "")
         .split(",")
@@ -1785,7 +1869,11 @@
       const values = Array.from(attempt.titles || [])
         .map(titleSortValue)
         .filter(value => value !== Number.MAX_SAFE_INTEGER);
-      return values.length ? Math.max(...values) : 0;
+      const reportSort = values.length ? Math.max(...values) : 0;
+      // The uploaded student table is an authoritative update to the PDFs.
+      // Keep its version visible, but sort it after PDF attempts so an Excel
+      // correction such as I7M A- supersedes a PDF I7C F.
+      return attempt.sources?.has("Excel") ? 1000000000000 + reportSort : reportSort;
     }
 
     function isRowWithinReportCutoff(row, cutoff) {
@@ -1833,7 +1921,8 @@
           row["Term Batch Number"],
           row["L Level"],
           row["Course Code"],
-          row["Grade"]
+          row["Grade"],
+          row["Source"] || "PDF"
         ].join("::");
         if (seen.has(key)) continue;
         seen.add(key);
@@ -1860,7 +1949,8 @@
           row["Term Batch Number"],
           row["L Level"],
           row["Course Code"],
-          row["Grade"]
+          row["Grade"],
+          row["Source"] || "PDF"
         ].join("::");
         if (seen.has(key)) continue;
         seen.add(key);
@@ -1921,11 +2011,9 @@
         x.termBatchNumbers.add(blankLabel(r["Term Batch Number"]));
         addBatchValues(x.pdfBatches, r["Batch Number"]);
         addTitleValues(x.titles, r["Title"]);
-        const attemptKey = [
-          blankLabel(r["Term Batch Number"]),
-          blankLabel(r["L Level"]),
-          grade
-        ].join("::");
+        const attemptKey = r["Title"]
+          ? [blankLabel(r["Title"]), grade].join("::")
+          : [blankLabel(r["Term Batch Number"]), blankLabel(r["L Level"]), grade].join("::");
         if (!x.attemptKeys.has(attemptKey)) {
           x.attemptKeys.add(attemptKey);
           x.seq += 1;
@@ -1934,13 +2022,16 @@
             termSort,
             levelSort,
             seq: x.seq,
-            titles: new Set()
+            titles: new Set(),
+            sources: new Set()
           };
+          attempt.sources.add(r["Source"] === "Excel" ? "Excel" : "PDF");
           addTitleValues(attempt.titles, r["Title"]);
           x.attemptMap.set(attemptKey, attempt);
           x.attempts.push(attempt);
         } else {
           addTitleValues(x.attemptMap.get(attemptKey).titles, r["Title"]);
+          x.attemptMap.get(attemptKey).sources.add(r["Source"] === "Excel" ? "Excel" : "PDF");
         }
       }
 
@@ -1996,10 +2087,12 @@
 
         return setRowMeta(row, {
           highlightLatestGrade: hasPriorPassBeforeLatestFail,
+          latestGradeFromExcel: latestAttempt.sources?.has("Excel") || false,
           gradeTimeline: orderedAttempts.map((attempt, idx) => ({
             grade: blankLabel(attempt.grade),
             label: formatAttemptGradeLabel(attempt),
             titles: Array.from(attempt.titles || []),
+            sources: Array.from(attempt.sources || []),
             highlightPass: hasPriorPassBeforeLatestFail && idx < orderedAttempts.length - 1 && isPassingGrade(attempt.grade)
           })),
           titleTimeline: orderedAttempts.flatMap((attempt, idx) =>
@@ -2193,6 +2286,7 @@
       const gradeMap = new Map();
       const latestGpaByStudent = new Map();
       const specialFailKeys = new Set();
+      const excelLatestKeys = new Set();
       const specialTitlesByStudent = new Map();
       const attemptTimelineByKey = new Map();
       const retakeFeeByStudentBatch = new Map();
@@ -2238,6 +2332,7 @@
           (row.__meta.priorPassTitles || []).forEach(title => titleInfo.priorPassTitles.add(title));
           (row.__meta.latestFailTitles || []).forEach(title => titleInfo.latestFailTitles.add(title));
         }
+        if (row.__meta?.latestGradeFromExcel) excelLatestKeys.add(key);
       }
 
       const courseColumns = getStatusCourseColumns(statusRows);
@@ -2273,7 +2368,7 @@
         return out;
       });
 
-      return { rows, specialFailKeys, specialTitlesByStudent, attemptTimelineByKey };
+      return { rows, specialFailKeys, specialTitlesByStudent, attemptTimelineByKey, excelLatestKeys };
     }
 
     function buildStudentCourseAttemptRows(courseRows, statusRows) {
@@ -2639,6 +2734,23 @@
       });
     }
 
+    function applyExcelLatestGradeSourceStyles(ws, statusRows, excelLatestKeys) {
+      if (!statusRows.length || !excelLatestKeys?.size) return;
+      const courseColumns = getStatusCourseColumns(statusRows);
+      const headers = ws.getRow(1).values.slice(1);
+      const headerToIndex = new Map(headers.map((header, idx) => [header, idx + 1]));
+      courseColumns.forEach(courseCode => {
+        const colIdx = headerToIndex.get(courseCode);
+        if (!colIdx) return;
+        statusRows.forEach((row, rowIdx) => {
+          const studentId = String(row["BO Id"] || "").trim().toUpperCase();
+          if (!excelLatestKeys.has(`${studentId}::${courseCode}`)) return;
+          const cell = ws.getCell(rowIdx + 2, colIdx);
+          cell.font = { ...(cell.font || {}), bold: true };
+        });
+      });
+    }
+
     function applyExcelCourseAttemptStyles(ws, statusRows, attemptTimelineByKey, specialFailKeys) {
       if (!statusRows.length || !attemptTimelineByKey?.size) return;
       const courseColumns = getStatusCourseColumns(statusRows);
@@ -2651,14 +2763,18 @@
         statusRows.forEach((row, rowIdx) => {
           const studentId = String(row["BO Id"] || "").trim().toUpperCase();
           const key = `${studentId}::${courseCode}`;
-          if (!specialFailKeys.has(key)) return;
           const timeline = attemptTimelineByKey.get(key) || [];
-          if (!timeline.length) return;
+          if (!timeline.length || (!specialFailKeys.has(key) && !timeline.some(entry => entry.sources?.includes("Excel")))) return;
 
           const richText = [];
           timeline.forEach((entry, idx) => {
             if (idx > 0) richText.push({ text: ", " });
-            if (entry.highlightPass) {
+            if (entry.sources?.includes("Excel")) {
+              richText.push({
+                text: entry.label || entry.grade,
+                font: { bold: true }
+              });
+            } else if (entry.highlightPass) {
               richText.push({
                 text: entry.label || entry.grade,
                 font: { bold: true, color: { argb: "FF166534" } }
@@ -2707,7 +2823,12 @@
           const richText = [];
           timeline.forEach((entry, idx) => {
             if (idx > 0) richText.push({ text: ", " });
-            if (entry.highlightPass) {
+            if (entry.sources?.includes("Excel")) {
+              richText.push({
+                text: entry.label || entry.grade,
+                font: { bold: true }
+              });
+            } else if (entry.highlightPass) {
               richText.push({
                 text: entry.label || entry.grade,
                 font: { bold: true, color: { argb: "FF166534" } }
@@ -3502,6 +3623,7 @@
 
     processBtn.addEventListener("click", async () => {
       const files = Array.from(fileInput.files || []);
+      const studentTableFile = studentTableFileInput.files?.[0] || null;
       if (!files.length) {
         setStatus("Please choose at least one PDF file.", "warn");
         return;
@@ -3540,10 +3662,15 @@
       renderTable(feeSummaryTable, [], "feeSummary");
       renderTable(feeStudentDetailsTable, [], "feeStudentDetails");
       renderTable(courseFeeSummaryTable, [], "courseFeeSummary");
-      setStatus(`Reading ${files.length} PDF file(s) and extracting student/course rows...`, "ok");
+      setStatus(
+        `Reading ${files.length} PDF file(s)${studentTableFile ? " and the student Excel table" : ""} and extracting student/course rows...`,
+        "ok"
+      );
 
       try {
-        const rows = await extractFromFiles(files);
+        const pdfRows = await extractFromFiles(files);
+        const excelRows = studentTableFile ? await readStudentTable(studentTableFile) : [];
+        const rows = [...pdfRows, ...excelRows];
         if (!rows.length) {
           setStatus(
             "No rows matched. Please share one page if your PDF format is different.",
@@ -3675,6 +3802,7 @@
       applyExcelStudentMatrixStyles(ws, statusRows, { specialFailKeys: latestGradeReport.specialFailKeys });
       applyExcelStudentMatrixStyles(ws2, statusRows, { specialFailKeys: latestGradeReport.specialFailKeys });
       applyExcelStudentMatrixStyles(ws4, statusRows, { specialFailKeys: latestGradeReport.specialFailKeys });
+      applyExcelLatestGradeSourceStyles(ws4, statusRows, latestGradeReport.excelLatestKeys);
       applyExcelSpecialTitleStyles(ws, statusRows, latestGradeReport.specialTitlesByStudent);
       applyExcelSpecialTitleStyles(ws2, courseAttemptRows, latestGradeReport.specialTitlesByStudent);
       applyExcelSpecialTitleStyles(ws4, latestGradeReport.rows, latestGradeReport.specialTitlesByStudent);
