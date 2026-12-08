@@ -2309,6 +2309,7 @@
         );
         const currentGpa = latestGpaByStudent.get(studentId);
         if (
+          row["Source"] !== "Excel" &&
           gpa !== "" &&
           gpa !== null &&
           gpa !== undefined &&
